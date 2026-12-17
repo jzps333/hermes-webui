@@ -685,9 +685,9 @@ let _sessionCompletionUnreadClearedMemory = {};
 let _sessionObservedStreaming = null;
 const _sessionStreamingById = new Map();
 const _sessionListSnapshotById = new Map();
-// sid -> {last_message_at, transcript_generation} of the transcript the last
-// visit loaded, so a later list row describing that same transcript can be
-// acknowledged in list units (#9692).
+// sid -> {last_message_at, transcript_generation, unread_order} of the
+// transcript the last visit loaded, so a later list row describing that same
+// transcript can be acknowledged in list units (#9692).
 const _sessionVisitAckById = new Map();
 const _sessionListSourceById = new Map();
 let _sessionListPointerActive = false;
@@ -1585,20 +1585,23 @@ function _acknowledgeSessionVisit(sid, messageCount = 0, lastMessageAt = 0, back
   ) {
     messageCount = listedCount;
   }
+  _setSessionViewedCount(sid, messageCount);
   // The cached row can also lag behind the transcript (a reply completed after
-  // the last list poll), so remember what the visit saw for the next poll.
+  // the last list poll), so remember what the visit saw for the next poll,
+  // with the unread order it acknowledged: a completion marker recorded later
+  // gets a higher one.
   if (typeof _sessionVisitAckById !== 'undefined' && _sessionVisitAckById) {
     const visitedAt = Number(lastMessageAt) || 0;
     if (visitedAt > 0) {
       _sessionVisitAckById.set(sid, {
         last_message_at: visitedAt,
         transcript_generation: _sessionTranscriptGenerationForUnread(sid),
+        unread_order: _nextSessionCompletionUnreadOrder(sid) - 1,
       });
     } else {
       _sessionVisitAckById.delete(sid);
     }
   }
-  _setSessionViewedCount(sid, messageCount);
   _syncSessionListSnapshotOnVisit(sid, messageCount, lastMessageAt);
   if(backgroundRepaint&&typeof _repaintSidebarForBackgroundChurn==='function'){
     _repaintSidebarForBackgroundChurn();
@@ -2166,7 +2169,9 @@ function _markPollingCompletionUnreadTransitions(sessions) {
     const cronRunning = Boolean(s.cron_running);
     // #9692: a row with no activity newer than the transcript the last visit
     // loaded (same generation) only restates that transcript in list units, so
-    // acknowledge its count instead of treating it as a new completion.
+    // acknowledge its count instead of treating it as a new completion. A
+    // live completion marker recorded since the visit (in this tab or another)
+    // is newer activity than that, so it ends the acknowledgement and is kept.
     const visitAck = typeof _sessionVisitAckById !== 'undefined' && _sessionVisitAckById
       ? _sessionVisitAckById.get(sid) : null;
     const coveredByVisit = Boolean(
@@ -2174,6 +2179,12 @@ function _markPollingCompletionUnreadTransitions(sessions) {
       && lastMessageAt > 0 && lastMessageAt <= visitAck.last_message_at
       && _sessionTranscriptGenerationForUnread(sid, s.transcript_generation)
         === visitAck.transcript_generation
+      && ![
+        _getSessionCompletionUnread()[sid],
+        _readStoredJsonMap(SESSION_COMPLETION_UNREAD_KEY)[sid],
+      ].some((marker) => marker
+        && _sessionCompletionUnreadOrder(marker) > visitAck.unread_order
+        && !_markerLosesToUnreadClear(marker, _readSessionCompletionUnreadCleared()[sid]))
     );
     if (coveredByVisit) {
       _setSessionViewedCount(sid, messageCount, visitAck.transcript_generation);

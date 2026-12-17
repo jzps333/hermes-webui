@@ -496,12 +496,15 @@ def test_visible_tab_message_load_still_syncs_viewed_count():
 
 # ── Functional: list and detail counts in different units (#9692) ───────────
 
-def _count_units_script(*, listed: dict, detail: dict, viewed_before: dict, polled: dict | None = None) -> str:
+def _count_units_script(
+    *, listed: dict, detail: dict, viewed_before: dict, polled: dict | None = None, after_visit: str = ""
+) -> str:
     """Visit a session whose /api/sessions row and /api/session detail report
     message_count in different units, switch to another session, then run a
-    list poll (of the unchanged row unless ``polled`` is given). Reports the
-    viewed record, whether the row reads as unread, and whether the poll left a
-    completion-unread marker."""
+    list poll (of the unchanged row unless ``polled`` is given). ``after_visit``
+    runs between the switch and the poll. Reports the viewed record, whether the
+    row reads as unread, and whether the poll left a completion-unread marker
+    (in this client's cache and in the shared store)."""
     names = (
         "_getSessionViewedCounts",
         "_saveSessionViewedCounts",
@@ -571,10 +574,12 @@ const viewed = _sessionViewedCountRecord(_getSessionViewedCounts()[listed.sessio
 // Switch away, then the next /api/sessions poll returns the row.
 S = {{ session: {{ session_id: 'other', message_count: 1 }}, busy: false }};
 const unreadAfterVisit = _hasUnreadForSession(listed);
+{after_visit}
 _markPollingCompletionUnreadTransitions([polled]);
 const marker = _hasSessionCompletionUnread(polled.session_id);
+const storedMarker = polled.session_id in _readStoredJsonMap(SESSION_COMPLETION_UNREAD_KEY);
 const unreadAfterPoll = _hasUnreadForSession(polled);
-console.log(JSON.stringify({{viewed, unreadAfterVisit, marker, unreadAfterPoll}}));
+console.log(JSON.stringify({{viewed, unreadAfterVisit, marker, storedMarker, unreadAfterPoll}}));
 """
 
 
@@ -732,3 +737,28 @@ def test_visit_ack_does_not_carry_over_to_another_generation():
     ))
     assert out["marker"] is True
     assert out["unreadAfterPoll"] is True
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        # this client marks a background completion (e.g. its stream ended)
+        "_markSessionCompletionUnread('long', 1610);",
+        # another client stores its marker; this client's cache has not seen it
+        "_store[SESSION_COMPLETION_UNREAD_KEY] = JSON.stringify({long: {message_count: 1610,"
+        " completed_at: Date.now(), unread_order: _nextSessionCompletionUnreadOrder('long')}});",
+    ],
+    ids=["this-client", "other-client"],
+)
+def test_visit_ack_keeps_a_completion_recorded_after_the_visit(record):
+    """A delayed list result that is no newer than the visit only shows that its
+    own messages were seen. A completion recorded after the visit is newer
+    activity, so the result must not clear its marker."""
+    out = _run_node(_count_units_script(
+        listed=_row(1591, 1316, last=100.0),
+        detail=_detail(1320, last=110.0),
+        viewed_before={"message_count": 1290, "transcript_generation": 0},
+        polled=_row(1591, 1316, last=100.0),
+        after_visit=record,
+    ))
+    assert out["storedMarker"] is True, "the newer completion's marker must survive the old result"
