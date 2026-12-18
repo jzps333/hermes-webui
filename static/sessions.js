@@ -685,9 +685,9 @@ let _sessionCompletionUnreadClearedMemory = {};
 let _sessionObservedStreaming = null;
 const _sessionStreamingById = new Map();
 const _sessionListSnapshotById = new Map();
-// sid -> {last_message_at, transcript_generation} of the
-// transcript the last visit loaded, so a later list row describing that same
-// transcript can be acknowledged in list units (#9692).
+// sid -> {last_message_at, transcript_generation} of the transcript the last
+// visit loaded, so a later list row describing that same transcript can be
+// acknowledged in list units (#9692).
 const _sessionVisitAckById = new Map();
 const _sessionListSourceById = new Map();
 let _sessionListPointerActive = false;
@@ -2127,6 +2127,7 @@ function _markSessionCompletedInList(session, previousSid = null) {
     _forgetObservedStreamingSession(previousSid);
     _sessionListSnapshotById.delete(previousSid);
     _sessionListSourceById.delete(previousSid);
+    if (typeof _sessionVisitAckById !== 'undefined' && _sessionVisitAckById) _sessionVisitAckById.delete(previousSid);
   }
   _sessionListSnapshotById.set(finalSid, {
     message_count: messageCount,
@@ -2150,6 +2151,7 @@ function _markPollingCompletionUnreadTransitions(sessions) {
     && typeof _allSessionsScope.sidebarSource === 'string'
     ? _allSessionsScope.sidebarSource
     : null;
+  let storedUnread = null;
   for (const s of sessions) {
     if (!s || !s.session_id) continue;
     const sid = s.session_id;
@@ -2170,21 +2172,21 @@ function _markPollingCompletionUnreadTransitions(sessions) {
     // #9692: a row with no activity newer than the transcript the last visit
     // loaded (same generation) only restates that transcript in list units, so
     // acknowledge its count instead of treating it as a new completion. A live
-    // completion marker for newer activity than the visit (or that does not
-    // say which activity it is for) is treated as newer activity, so it ends
-    // the acknowledgement and is kept.
+    // completion marker for activity newer than the visit (or that does not say
+    // which activity it is for) ends the acknowledgement, so it is kept.
     const visitAck = typeof _sessionVisitAckById !== 'undefined' && _sessionVisitAckById
       ? _sessionVisitAckById.get(sid) : null;
     const rowGeneration = visitAck ? _sessionTranscriptGenerationForUnread(sid, s.transcript_generation) : 0;
     const markers = visitAck ? [
       _getSessionCompletionUnread()[sid],
-      _readStoredJsonMap(SESSION_COMPLETION_UNREAD_KEY)[sid],
+      (storedUnread = storedUnread || _readStoredJsonMap(SESSION_COMPLETION_UNREAD_KEY))[sid],
     ].filter(Boolean) : [];
     const coveredByVisit = Boolean(
       visitAck && !isStreaming && !cronRunning
       && lastMessageAt > 0 && lastMessageAt <= visitAck.last_message_at
       && rowGeneration === visitAck.transcript_generation
-      && !markers.some((marker) => !(Number(marker.last_message_at) <= visitAck.last_message_at)
+      && !markers.some((marker) => !(typeof marker.last_message_at === 'number' && marker.last_message_at > 0
+        && marker.last_message_at <= visitAck.last_message_at)
         && !_markerLosesToUnreadClear(marker, _readSessionCompletionUnreadCleared()[sid]))
     );
     if (coveredByVisit) {
@@ -2194,9 +2196,13 @@ function _markPollingCompletionUnreadTransitions(sessions) {
         _setSessionViewedCount(sid, messageCount, rowGeneration);
       }
     }
-    // A row from an older generation predates the visit: it is not a new
-    // completion and does not end the acknowledgement.
-    const olderThanVisit = Boolean(visitAck && rowGeneration < visitAck.transcript_generation);
+    // A row that says it is from an older generation can come from a poll that
+    // started before the visit: skip it once, keeping the acknowledgement and
+    // the snapshot. A second one means the server reset the generation.
+    const olderThanVisit = Boolean(visitAck && !visitAck.olderSkipped
+      && s.transcript_generation >= 0 && typeof s.transcript_generation === 'number'
+      && rowGeneration < visitAck.transcript_generation);
+    if (olderThanVisit) visitAck.olderSkipped = true;
     if (visitAck && !coveredByVisit && !olderThanVisit && !isStreaming) {
       _sessionVisitAckById.delete(sid);
     }
@@ -2204,15 +2210,14 @@ function _markPollingCompletionUnreadTransitions(sessions) {
     const completedWithNewMessages = !cronRunning && Boolean(
       (previousSnapshot || observedStreaming)
       && !isStreaming
-      && !coveredByVisit
-      && !olderThanVisit
       && (
         messageCount > Number((previousSnapshot || observedStreaming).message_count || 0)
         || lastMessageAt > Number((previousSnapshot || observedStreaming).last_message_at || 0)
       )
     );
     const completedPersistedObservedStream = !cronRunning && Boolean(observedStreaming && !isStreaming);
-    if (completedObservedStream || completedPersistedObservedStream || completedWithNewMessages) {
+    if (!coveredByVisit && !olderThanVisit
+      && (completedObservedStream || completedPersistedObservedStream || completedWithNewMessages)) {
       if (!_isSessionActivelyViewedForList(sid)) {
         // Tag cron session-list markers with source+profile so profile-switch
         // reset can clear only inactive-profile cron dots (#5960 / #5975 re-gate).
@@ -2245,7 +2250,7 @@ function _markPollingCompletionUnreadTransitions(sessions) {
     } else {
       _forgetObservedStreamingSession(sid);
     }
-    _sessionListSnapshotById.set(sid, {
+    if (!olderThanVisit) _sessionListSnapshotById.set(sid, {
       message_count: messageCount,
       last_message_at: lastMessageAt,
     });

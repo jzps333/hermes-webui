@@ -641,115 +641,97 @@ def test_visit_acknowledges_listed_count_of_unchanged_session(raw, visible, deta
     assert out["unreadAfterPoll"] is False
 
 
-def test_visit_does_not_acknowledge_listed_activity_newer_than_the_transcript():
-    """Control: a row whose activity is newer than the transcript the user saw
-    describes a reply that was never displayed, so it stays unread."""
+@pytest.mark.parametrize(
+    "listed,detail",
+    [
+        (_row(1600, 1320, last=105.0), _detail(1317)),
+        (_row(1591, 1316, generation=1), _detail(40, generation=2)),
+        (_row(1600, 1320, last=0), _detail(1317)),
+        (_row(1300, 1300), _detail(1317)),
+    ],
+    ids=["row-newer-than-transcript", "row-from-older-generation", "row-without-timestamp", "row-behind-transcript"],
+)
+def test_visit_acknowledges_only_the_transcript_count_when_the_row_may_differ(listed, detail):
+    """Control: a row with activity newer than the transcript (a reply never
+    displayed), from an older generation (before a truncation), without a
+    timestamp, or behind the transcript does not describe what the user saw,
+    so the visit acknowledges the transcript count, not the row's."""
+    generation = detail["transcript_generation"]
     out = _run_node(_count_units_script(
-        listed=_row(1600, 1320, last=105.0),
-        detail=_detail(1317, last=100.0),
-        viewed_before={"message_count": 1300, "transcript_generation": 0},
+        listed=listed,
+        detail=detail,
+        viewed_before={"message_count": 30, "transcript_generation": generation},
     ))
-    assert out["viewed"] == {"message_count": 1317, "transcript_generation": 0}
-    assert out["unreadAfterVisit"] is True
-    assert out["marker"] is True
+    assert out["viewed"] == {"message_count": detail["message_count"], "transcript_generation": generation}
 
 
-def test_visit_does_not_acknowledge_listed_count_from_another_generation():
-    """Control: a row from an older transcript generation (before a truncation)
-    must not raise the new generation's watermark, or messages below the old
-    raw count would read as already seen."""
-    out = _run_node(_count_units_script(
-        listed=_row(1591, 1316, generation=1),
-        detail=_detail(40, generation=2),
-        viewed_before={"message_count": 30, "transcript_generation": 2},
-    ))
-    assert out["viewed"] == {"message_count": 40, "transcript_generation": 2}
+# _STALE_CACHE: the cached row lags behind the transcript the visit loads (a
+# reply completed after the last list poll). _GEN_3: the visit loads generation 3.
+_STALE_CACHE = {"listed": _row(1591, 1316), "detail": _detail(1320, last=110.0),
+                "viewed_before": {"message_count": 1290, "transcript_generation": 0}}
+_GEN_3 = {"listed": _row(60, 40, last=200.0, generation=3), "detail": _detail(40, last=200.0, generation=3),
+          "viewed_before": {"message_count": 30, "transcript_generation": 3}}
+_NO_GENERATION = {k: v for k, v in _row(70, 45, last=250.0).items() if k != "transcript_generation"}
 
 
-def test_reply_after_the_visit_still_marks_the_session_unread():
-    """Control: once the visit acknowledged the listed count, a later reply
-    that grows the row while the user is elsewhere is still new activity."""
-    out = _run_node(_count_units_script(
-        listed=_row(1591, 1316),
-        detail=_detail(1317),
-        viewed_before={"message_count": 1300, "transcript_generation": 0},
-        polled=_row(1603, 1320, last=110.0),
-    ))
-    assert out["viewed"] == {"message_count": 1591, "transcript_generation": 0}
-    assert out["unreadAfterVisit"] is False
+@pytest.mark.parametrize(
+    "visit,polled",
+    [
+        ({**_STALE_CACHE, "detail": _detail(1317)}, _row(1603, 1320, last=110.0)),
+        (_STALE_CACHE, _row(1610, 1322, last=120.0)),
+        (_STALE_CACHE, {**_row(1603, 1320, last=110.0), "transcript_generation": 1}),
+        *[(_GEN_3, {**_NO_GENERATION, **extra}) for extra in ({}, {"transcript_generation": None},
+                                                             {"transcript_generation": -1})],
+        (_GEN_3, [_row(70, 45, last=250.0)] * 2),
+    ],
+    ids=["reply-after-visit", "newer-than-visit", "newer-generation", "row-without-generation",
+         "row-generation-null", "row-generation-negative", "generation-reset"],
+)
+def test_visit_ack_does_not_hide_new_activity(visit, polled):
+    """Control: a reply after the visit, a newer generation (a truncation after
+    the visit), a row that does not say its generation, or a server that reset
+    the generation (seen on a second poll) is activity the user has not seen."""
+    out = _run_node(_count_units_script(**visit, polled=polled))
     assert out["marker"] is True
     assert out["unreadAfterPoll"] is True
 
 
-def test_visit_does_not_lower_the_acknowledged_count_to_a_stale_row():
-    """Control: a list row that lags behind the loaded transcript must not
-    lower the visit snapshot, or the next poll that catches up re-flags it."""
-    out = _run_node(_count_units_script(
-        listed=_row(1300, 1300),
-        detail=_detail(1317),
-        viewed_before={"message_count": 1290, "transcript_generation": 0},
-        polled=_row(1317, 1317),
-    ))
-    assert out["viewed"] == {"message_count": 1317, "transcript_generation": 0}
+@pytest.mark.parametrize(
+    "visit,polled",
+    [
+        # a list row that lags behind the loaded transcript must not lower the
+        # visit snapshot, or the next poll that catches up re-flags it
+        ({"listed": _row(1300, 1300), "detail": _detail(1317),
+          "viewed_before": {"message_count": 1290, "transcript_generation": 0}}, _row(1317, 1317)),
+        # a poll that started before the reply finished lands after the visit
+        (_STALE_CACHE, [{**_row(1603, 1320, last=110.0), "is_streaming": True}, _row(1603, 1320, last=110.0)]),
+        # a poll that started before the visit lands with the older generation
+        # (whose last message may even be later, before a truncation)
+        *[({**_GEN_3, "listed": _row(1591, 1316, last=last, generation=1)},
+           [_row(1591, 1316, last=last, generation=1), _row(60, 40, last=200.0, generation=3)])
+          for last in (100.0, 250.0)],
+    ],
+    ids=["stale-row", "delayed-streaming-row", "older-generation", "older-generation-later-last"],
+)
+def test_delayed_poll_after_the_visit_keeps_the_session_read(visit, polled):
+    out = _run_node(_count_units_script(**visit, polled=polled))
     assert out["marker"] is False
     assert out["unreadAfterPoll"] is False
 
 
-def test_visit_does_not_acknowledge_listed_count_without_a_timestamp():
-    """Control: without last_message_at the row cannot be shown to be no newer
-    than the transcript, so only the transcript count is acknowledged."""
-    out = _run_node(_count_units_script(
-        listed=_row(1600, 1320, last=0),
-        detail=_detail(1317),
-        viewed_before={"message_count": 1300, "transcript_generation": 0},
-    ))
-    assert out["viewed"] == {"message_count": 1317, "transcript_generation": 0}
-
-
 @pytest.mark.parametrize("cached_raw", [1591, 1300])
-def test_visit_with_a_stale_cached_row_acknowledges_the_next_matching_poll(cached_raw):
-    """The cached /api/sessions row can lag behind the transcript the visit
-    loaded (a reply completed after the last poll). The visit can then only
-    acknowledge the older raw count, so later polls that report the same
-    activity in raw units must finish the acknowledgement instead of marking
-    the reply the user already saw as unread. Once it is written, those polls
-    have nothing to save."""
+def test_visit_with_a_stale_cached_row_acknowledges_later_matching_polls(cached_raw):
+    """The visit can only acknowledge the cached row's older raw count, so
+    later polls that report the loaded transcript in raw units must finish the
+    acknowledgement instead of marking the reply the user already saw as
+    unread. Once it is written, those polls have nothing to save."""
     out = _run_node(_count_units_script(
-        listed=_row(cached_raw, cached_raw - 275, last=100.0),
-        detail=_detail(1320, last=110.0),
-        viewed_before={"message_count": 1290, "transcript_generation": 0},
+        **{**_STALE_CACHE, "listed": _row(cached_raw, cached_raw - 275)},
         polled=[_row(1603, 1320, last=110.0)] * 2,
     ))
     assert out["marker"] is False, "a poll with no activity newer than the visit must not re-flag it"
     assert out["unreadAfterPoll"] is False
     assert out["pollViewedReads"] == 0, "a poll with nothing new must not re-save the viewed map"
-
-
-def test_visit_ack_does_not_hide_a_reply_newer_than_the_visit():
-    """Control: after a visit with a stale cached row, a poll whose activity is
-    newer than the loaded transcript is a reply the user has not seen."""
-    out = _run_node(_count_units_script(
-        listed=_row(1591, 1316, last=100.0),
-        detail=_detail(1320, last=110.0),
-        viewed_before={"message_count": 1290, "transcript_generation": 0},
-        polled=_row(1610, 1322, last=120.0),
-    ))
-    assert out["marker"] is True
-    assert out["unreadAfterPoll"] is True
-
-
-def test_visit_ack_does_not_carry_over_to_another_generation():
-    """Control: a poll from a newer transcript generation (a truncation after
-    the visit) is not covered by the visit's acknowledgement."""
-    out = _run_node(_count_units_script(
-        listed=_row(1591, 1316, last=100.0),
-        detail=_detail(1320, last=110.0),
-        viewed_before={"message_count": 1290, "transcript_generation": 0},
-        polled={**_row(1603, 1320, last=110.0), "transcript_generation": 1,
-                "transcript_generation_baseline": 0},
-    ))
-    assert out["marker"] is True
-    assert out["unreadAfterPoll"] is True
 
 
 # Another client stores its marker; the storage event drops this client's cache.
@@ -758,6 +740,7 @@ _STORE_MARKER = (
     " _sessionCompletionUnread = null;"
 )
 _CLOCK_BACK = "const _now = Date.now(); Date.now = () => _now - 60000;"
+_ODD_TIMES = ("0", "null", "-1", '""', '"105"', "true", "[1]")
 
 
 @pytest.mark.parametrize(
@@ -772,17 +755,19 @@ _CLOCK_BACK = "const _now = Date.now(); Date.now = () => _now - 60000;"
         (1591, _CLOCK_BACK + "_markSessionCompletionUnread('long', 1610);"),
         # same, with another client's poll marker for a newer row
         (1591, _CLOCK_BACK + _STORE_MARKER % "completed_at: Date.now(), unread_order: Date.now(), last_message_at: 120"),
+        # markers whose activity time is not a usable number
+        *[(1591, _STORE_MARKER % f"completed_at: Date.now(), unread_order: Date.now(), last_message_at: {at}")
+          for at in _ODD_TIMES],
     ],
-    ids=["this-client", "other-client", "this-client-clock-back", "other-client-clock-back"],
+    ids=["this-client", "other-client", "this-client-clock-back", "other-client-clock-back",
+         *[f"marker-at-{at}" for at in _ODD_TIMES]],
 )
 def test_visit_ack_keeps_a_completion_recorded_after_the_visit(viewed, record):
     """A delayed list result that is no newer than the visit only shows that its
-    own messages were seen. A completion recorded after the visit is treated as
-    newer activity, whatever the clock says, so the result must not clear it."""
+    own messages were seen. A marker for activity newer than the visit, or one
+    that does not say which activity it is for, must survive that result."""
     out = _run_node(_count_units_script(
-        listed=_row(1591, 1316, last=100.0),
-        detail=_detail(1320, last=110.0),
-        viewed_before={"message_count": viewed, "transcript_generation": 0},
+        **{**_STALE_CACHE, "viewed_before": {"message_count": viewed, "transcript_generation": 0}},
         polled=_row(1591, 1316, last=100.0),
         after_visit=record,
     ))
@@ -804,28 +789,9 @@ _sessionListSnapshotById.set('long', snapshot);
 _sessionCompletionUnread = null;
 """
     out = _run_node(_count_units_script(
-        listed=_row(1591, 1316, last=100.0),
-        detail=_detail(1320, last=110.0),
-        viewed_before={"message_count": 1290, "transcript_generation": 0},
+        **_STALE_CACHE,
         polled=_row(1603, 1320, last=110.0),
         after_visit=other_client_poll,
     ))
     assert out["storedMarker"] is False
     assert out["unreadAfterPoll"] is False
-
-
-@pytest.mark.parametrize("old_last", [100.0, 250.0])
-def test_older_generation_poll_keeps_the_visit_ack(old_last):
-    """A poll that started before the visit can land after it with the row's
-    older transcript generation (whose last message may even be later, before
-    a truncation). It says nothing about the generation the user saw, so the
-    next poll of that generation is still acknowledged."""
-    out = _run_node(_count_units_script(
-        listed=_row(1591, 1316, last=old_last, generation=1),
-        detail=_detail(40, last=200.0, generation=2),
-        viewed_before={"message_count": 30, "transcript_generation": 2},
-        polled=[_row(1591, 1316, last=old_last, generation=1), _row(60, 40, last=200.0, generation=2)],
-    ))
-    assert out["marker"] is False
-    assert out["unreadAfterPoll"] is False
-
