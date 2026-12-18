@@ -497,14 +497,15 @@ def test_visible_tab_message_load_still_syncs_viewed_count():
 # ── Functional: list and detail counts in different units (#9692) ───────────
 
 def _count_units_script(
-    *, listed: dict, detail: dict, viewed_before: dict, polled: dict | None = None, after_visit: str = ""
+    *, listed: dict, detail: dict, viewed_before: dict, polled: dict | list | None = None, after_visit: str = ""
 ) -> str:
     """Visit a session whose /api/sessions row and /api/session detail report
     message_count in different units, switch to another session, then run a
-    list poll (of the unchanged row unless ``polled`` is given). ``after_visit``
-    runs between the switch and the poll. Reports the viewed record, whether the
-    row reads as unread, and whether the poll left a completion-unread marker
-    (in this client's cache and in the shared store)."""
+    list poll (of the unchanged row unless ``polled`` is given; a list runs one
+    poll per row). ``after_visit`` runs between the switch and the polls.
+    Reports the viewed record, whether the row reads as unread, whether the
+    last poll left a completion-unread marker (in this client's cache and in
+    the shared store), and how often that poll read the stored viewed map."""
     names = (
         "_getSessionViewedCounts",
         "_saveSessionViewedCounts",
@@ -537,10 +538,17 @@ let _sessionViewedCounts = null;
 let _sessionCompletionUnread = null;
 const _sessionListSnapshotById = new Map();
 const _sessionVisitAckById = new Map();
+let viewedReads = 0;
+const _getItem = localStorage.getItem;
+localStorage.getItem = (k) => {{
+  if (k === SESSION_VIEWED_COUNTS_KEY) viewedReads += 1;
+  return _getItem(k);
+}};
 const _sessionStreamingById = new Map();
 const INFLIGHT = {{}};
 const listed = {json.dumps(listed)};
-const polled = {json.dumps(polled or listed)};
+const polls = {json.dumps(polled if isinstance(polled, list) else [polled or listed])};
+const polled = polls[polls.length - 1];
 let _allSessions = [listed];
 let S = {{ session: {json.dumps(detail)}, busy: false }};
 function renderSessionListFromCache() {{}}
@@ -575,11 +583,14 @@ const viewed = _sessionViewedCountRecord(_getSessionViewedCounts()[listed.sessio
 S = {{ session: {{ session_id: 'other', message_count: 1 }}, busy: false }};
 const unreadAfterVisit = _hasUnreadForSession(listed);
 {after_visit}
+for (const row of polls.slice(0, -1)) _markPollingCompletionUnreadTransitions([row]);
+viewedReads = 0;
 _markPollingCompletionUnreadTransitions([polled]);
+const pollViewedReads = viewedReads;
 const marker = _hasSessionCompletionUnread(polled.session_id);
 const storedMarker = polled.session_id in _readStoredJsonMap(SESSION_COMPLETION_UNREAD_KEY);
 const unreadAfterPoll = _hasUnreadForSession(polled);
-console.log(JSON.stringify({{viewed, unreadAfterVisit, marker, storedMarker, unreadAfterPoll}}));
+console.log(JSON.stringify({{viewed, unreadAfterVisit, marker, storedMarker, unreadAfterPoll, pollViewedReads}}));
 """
 
 
@@ -699,17 +710,19 @@ def test_visit_does_not_acknowledge_listed_count_without_a_timestamp():
 def test_visit_with_a_stale_cached_row_acknowledges_the_next_matching_poll(cached_raw):
     """The cached /api/sessions row can lag behind the transcript the visit
     loaded (a reply completed after the last poll). The visit can then only
-    acknowledge the older raw count, so the next poll that reports the same
+    acknowledge the older raw count, so later polls that report the same
     activity in raw units must finish the acknowledgement instead of marking
-    the reply the user already saw as unread."""
+    the reply the user already saw as unread. Once it is written, those polls
+    have nothing to save."""
     out = _run_node(_count_units_script(
         listed=_row(cached_raw, cached_raw - 275, last=100.0),
         detail=_detail(1320, last=110.0),
         viewed_before={"message_count": 1290, "transcript_generation": 0},
-        polled=_row(1603, 1320, last=110.0),
+        polled=[_row(1603, 1320, last=110.0)] * 2,
     ))
     assert out["marker"] is False, "a poll with no activity newer than the visit must not re-flag it"
     assert out["unreadAfterPoll"] is False
+    assert out["pollViewedReads"] == 0, "a poll with nothing new must not re-save the viewed map"
 
 
 def test_visit_ack_does_not_hide_a_reply_newer_than_the_visit():
@@ -739,26 +752,80 @@ def test_visit_ack_does_not_carry_over_to_another_generation():
     assert out["unreadAfterPoll"] is True
 
 
+# Another client stores its marker; the storage event drops this client's cache.
+_STORE_MARKER = (
+    "_store[SESSION_COMPLETION_UNREAD_KEY] = JSON.stringify({long: {message_count: 1610, %s}});"
+    " _sessionCompletionUnread = null;"
+)
+_CLOCK_BACK = "const _now = Date.now(); Date.now = () => _now - 60000;"
+
+
 @pytest.mark.parametrize(
-    "record",
+    "viewed,record",
     [
         # this client marks a background completion (e.g. its stream ended)
-        "_markSessionCompletionUnread('long', 1610);",
-        # another client stores its marker; this client's cache has not seen it
-        "_store[SESSION_COMPLETION_UNREAD_KEY] = JSON.stringify({long: {message_count: 1610,"
-        " completed_at: Date.now(), unread_order: _nextSessionCompletionUnreadOrder('long')}});",
+        (1290, "_markSessionCompletionUnread('long', 1610);"),
+        # another client records its marker
+        (1290, _STORE_MARKER % "completed_at: Date.now(), unread_order: _nextSessionCompletionUnreadOrder('long')"),
+        # the session was already read, so the visit writes no clear, and the
+        # clock steps back before the completion
+        (1591, _CLOCK_BACK + "_markSessionCompletionUnread('long', 1610);"),
+        # same, with another client's poll marker for a newer row
+        (1591, _CLOCK_BACK + _STORE_MARKER % "completed_at: Date.now(), unread_order: Date.now(), last_message_at: 120"),
     ],
-    ids=["this-client", "other-client"],
+    ids=["this-client", "other-client", "this-client-clock-back", "other-client-clock-back"],
 )
-def test_visit_ack_keeps_a_completion_recorded_after_the_visit(record):
+def test_visit_ack_keeps_a_completion_recorded_after_the_visit(viewed, record):
     """A delayed list result that is no newer than the visit only shows that its
-    own messages were seen. A completion recorded after the visit is newer
-    activity, so the result must not clear its marker."""
+    own messages were seen. A completion recorded after the visit is treated as
+    newer activity, whatever the clock says, so the result must not clear it."""
     out = _run_node(_count_units_script(
         listed=_row(1591, 1316, last=100.0),
         detail=_detail(1320, last=110.0),
-        viewed_before={"message_count": 1290, "transcript_generation": 0},
+        viewed_before={"message_count": viewed, "transcript_generation": 0},
         polled=_row(1591, 1316, last=100.0),
         after_visit=record,
     ))
     assert out["storedMarker"] is True, "the newer completion's marker must survive the old result"
+    assert out["unreadAfterPoll"] is True
+
+
+def test_visit_ack_clears_another_client_marker_for_the_reply_it_read():
+    """Another client that never visited marks the reply this client already
+    read. That marker is for activity no newer than the visit, so this client's
+    poll of the same row acknowledges it, in both clients."""
+    other_client_poll = """
+const ack = _sessionVisitAckById.get('long');
+const snapshot = _sessionListSnapshotById.get('long');
+_sessionVisitAckById.delete('long');
+_markPollingCompletionUnreadTransitions([polled]);
+_sessionVisitAckById.set('long', ack);
+_sessionListSnapshotById.set('long', snapshot);
+_sessionCompletionUnread = null;
+"""
+    out = _run_node(_count_units_script(
+        listed=_row(1591, 1316, last=100.0),
+        detail=_detail(1320, last=110.0),
+        viewed_before={"message_count": 1290, "transcript_generation": 0},
+        polled=_row(1603, 1320, last=110.0),
+        after_visit=other_client_poll,
+    ))
+    assert out["storedMarker"] is False
+    assert out["unreadAfterPoll"] is False
+
+
+@pytest.mark.parametrize("old_last", [100.0, 250.0])
+def test_older_generation_poll_keeps_the_visit_ack(old_last):
+    """A poll that started before the visit can land after it with the row's
+    older transcript generation (whose last message may even be later, before
+    a truncation). It says nothing about the generation the user saw, so the
+    next poll of that generation is still acknowledged."""
+    out = _run_node(_count_units_script(
+        listed=_row(1591, 1316, last=old_last, generation=1),
+        detail=_detail(40, last=200.0, generation=2),
+        viewed_before={"message_count": 30, "transcript_generation": 2},
+        polled=[_row(1591, 1316, last=old_last, generation=1), _row(60, 40, last=200.0, generation=2)],
+    ))
+    assert out["marker"] is False
+    assert out["unreadAfterPoll"] is False
+
